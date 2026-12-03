@@ -59,6 +59,16 @@ class TokenmeterTest(unittest.TestCase):
         self.assertEqual(m["codex:gpt-6.1-sol"][:4], [1_000_000, 1_000_000, 2_000_000, 0])
         self.assertAlmostEqual(m["codex:gpt-6.1-sol"][4], 12.2)
 
+    def test_untouched_logs_are_skipped(self):
+        # A file last written before the period cannot hold an entry from it, so it is not read at all.
+        old = os.path.join(self.tmp.name, "claude", "projects", "p", "old.jsonl")
+        write(old, [{"timestamp": NOW, "requestId": "r9", "cwd": "/x/proj-a", "message": {
+            "id": "m9", "model": "claude-opus-5-5", "usage": {"input_tokens": 7, "output_tokens": 0}}}])
+        three_days_ago = datetime.now(timezone.utc).timestamp() - 3 * 86400
+        os.utime(old, (three_days_ago, three_days_ago))
+        self.assertEqual(sum(r[0] for r in tokenly.collect(1).groups["day"].values()), 2_000_000)  # the fixture: 1M Claude + 1M Codex input
+        self.assertEqual(sum(r[0] for r in tokenly.collect(30).groups["day"].values()), 2_000_007)
+
     def test_providers(self):
         p = tokenly.collect(30).groups["provider"]
         self.assertEqual(sorted(p), ["Anthropic", "OpenAI"])

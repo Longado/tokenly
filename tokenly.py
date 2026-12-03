@@ -85,6 +85,13 @@ def codex_glob():
     return os.path.join(home, "sessions", "**", "*.jsonl")
 
 
+def recent(pattern, since):
+    """Log files written since `since`. An older file cannot hold a newer entry, and skipping it is what
+    keeps a one-day report from reading every log on the machine."""
+    cutoff = datetime.fromisoformat(since).timestamp()
+    return [f for f in glob.glob(pattern, recursive=True) if os.path.getmtime(f) >= cutoff]
+
+
 def read_jsonl(path):
     with open(path, errors="ignore") as fh:
         for ln in fh:
@@ -129,7 +136,7 @@ class Tally:
 def scan_claude(t):
     # Assistant messages carry usage; the same message can be logged several times.
     seen = set()
-    for f in glob.glob(claude_glob(), recursive=True):
+    for f in recent(claude_glob(), t.since):
         for d in read_jsonl(f):
             m = d.get("message")
             u = m.get("usage") if isinstance(m, dict) else None
@@ -148,7 +155,7 @@ def scan_claude(t):
 
 def scan_codex(t):
     # last_token_usage input includes both cache reads and cache writes.
-    for f in glob.glob(codex_glob(), recursive=True):
+    for f in recent(codex_glob(), t.since):
         model, project = "codex:?", ""
         for d in read_jsonl(f):
             p = d.get("payload") or {}
