@@ -42,7 +42,8 @@ class TokenmeterTest(unittest.TestCase):
                                      "output_tokens": 1_000_000}},
                 "rate_limits": {"plan_type": "pro", "primary": {"used_percent": 42.0, "window_minutes": 10080,
                                 "resets_at": 4102444800}, "secondary": {"used_percent": 99.0, "window_minutes": 300,
-                                "resets_at": 946684800}}}},
+                                "resets_at": 946684800},
+                                "credits": {"has_credits": True, "unlimited": False, "balance": "1234.5600"}}}},
             {"timestamp": "2000-01-01T00:00:00Z", "type": "event_msg", "payload": {"type": "token_count",
                 "info": {"last_token_usage": {"input_tokens": 9, "output_tokens": 9}}}},
         ])
@@ -76,14 +77,55 @@ class TokenmeterTest(unittest.TestCase):
 
     def test_quota(self):
         with open(os.path.join(self.tmp.name, "claude", ".claude.json"), "w") as f:
-            json.dump({"cachedUsageUtilization": {"utilization": {
+            json.dump({"cachedUsageUtilization": {"fetchedAtMs": 1796083200000, "utilization": {
                 "five_hour": None,
                 "seven_day": {"utilization": 88, "resets_at": "2100-01-01T00:00:00.123456+00:00"},
                 "seven_day_opus": {"utilization": 50, "resets_at": "2000-01-01T00:00:00+00:00"}}}}, f)
-        qs = {p: (plan, ms) for p, plan, ms in tokenly.quotas()}
-        self.assertEqual([(l, v) for l, v, _ in qs["Claude"][1]], [("7d", 88.0)])  # expired window dropped
-        self.assertEqual(qs["Codex"][0], "Pro")
-        self.assertEqual([(l, v) for l, v, _ in qs["Codex"][1]], [("7d", 42.0)])
+        qs = {q["product"]: q for q in tokenly.quotas()}
+        self.assertEqual([(l, v) for l, v, _ in qs["Claude"]["windows"]], [("7d", 88.0)])  # expired window dropped
+        self.assertEqual(qs["Claude"]["as_of"], datetime(2026, 12, 1, tzinfo=timezone.utc))
+        self.assertIsNone(qs["Claude"]["credits"])
+        self.assertEqual(qs["Codex"]["plan"], "Pro")
+        self.assertEqual([(l, v) for l, v, _ in qs["Codex"]["windows"]], [("7d", 42.0)])
+        self.assertEqual(qs["Codex"]["credits"], 1234.56)
+        self.assertEqual(qs["Codex"]["as_of"], datetime.fromisoformat(NOW).replace(microsecond=0))  # read to the second
+
+    def test_quota_json(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            tokenly.main(["--quota", "--json"])
+        codex = next(q for q in json.loads(out.getvalue()) if q["product"] == "Codex")
+        self.assertEqual(codex, {"product": "Codex", "plan": "Pro", "credits": 1234.56,
+                                 "as_of": datetime.fromisoformat(NOW).replace(microsecond=0).isoformat(),
+                                 "windows": [{"window": "7d", "used_percent": 42.0,
+                                              "resets_at": "2100-01-01T00:00:00+00:00"}]})
+
+    def test_quota_reads_the_newest_codex_log_only(self):
+        # The reading is in the log Codex wrote last, so older logs are not opened. A log without a reading is passed over.
+        older = os.path.join(self.tmp.name, "codex", "sessions", "2025", "old.jsonl")
+        write(older, [{"timestamp": "2025-01-01T00:00:00Z", "type": "event_msg", "payload": {
+            "type": "token_count", "rate_limits": {"plan_type": "plus", "credits": {"has_credits": True, "balance": "1"}}}}])
+        os.utime(older, (1_700_000_000, 1_700_000_000))
+        write(os.path.join(self.tmp.name, "codex", "sessions", "2026", "no-reading.jsonl"),
+              [{"timestamp": NOW, "type": "turn_context", "payload": {"model": "gpt-6.1-sol"}}])
+        opened = []
+        read = tokenly.read_jsonl
+        tokenly.read_jsonl = lambda path: opened.append(os.path.basename(path)) or read(path)
+        try:
+            codex = next(q for q in tokenly.quotas() if q["product"] == "Codex")
+        finally:
+            tokenly.read_jsonl = read
+        self.assertEqual(codex["plan"], "Pro")
+        self.assertNotIn("old.jsonl", opened)
+
+    def test_quota_credits_without_a_live_window(self):
+        # A balance is still worth showing after every limit window in the reading has reset.
+        write(os.path.join(self.tmp.name, "codex", "sessions", "2026", "s.jsonl"), [
+            {"timestamp": NOW, "type": "event_msg", "payload": {"type": "token_count", "rate_limits": {
+                "plan_type": "pro", "primary": {"used_percent": 5, "window_minutes": 10080, "resets_at": 946684800},
+                "credits": {"has_credits": True, "unlimited": False, "balance": "7"}}}}])
+        codex = next(q for q in tokenly.quotas() if q["product"] == "Codex")
+        self.assertEqual((codex["windows"], codex["credits"]), ([], 7.0))
 
     def test_quota_model_caps(self):
         later = "2100-01-01T00:00:00+00:00"
@@ -95,7 +137,7 @@ class TokenmeterTest(unittest.TestCase):
                             "scope": {"model": {"id": None, "display_name": "Fable"}}}],
                 "model_scoped": [{"display_name": "Fable", "utilization": 13, "resets_at": later},
                                  {"display_name": "Old", "utilization": 9, "resets_at": "2000-01-01T00:00:00+00:00"}]}}}, f)
-        qs = {p: ms for p, _, ms in tokenly.quotas()}
+        qs = {q["product"]: q["windows"] for q in tokenly.quotas()}
         self.assertEqual([(l, v) for l, v, _ in qs["Claude"]], [("7d", 22.0), ("7d Fable", 13.0)])
 
     def test_projects(self):
