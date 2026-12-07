@@ -182,12 +182,14 @@ def _iso(v):
 
 
 def quotas():
-    """Plan limits as the tools last recorded them locally: [(product, plan, [(window, pct, resets_at)])]."""
+    """Plan limits and credit balance as the tools last recorded them locally, one dict per product:
+    product, plan, windows [(window, pct, resets_at)], credits (Codex only) and as_of, when the tool read them."""
     out = []
     home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~")
     try:
         with open(os.path.join(home, ".claude.json")) as f:
-            util = (json.load(f).get("cachedUsageUtilization") or {}).get("utilization") or {}
+            cached = json.load(f).get("cachedUsageUtilization") or {}
+        util = cached.get("utilization") or {}
         meters = []
         for key, label in (("five_hour", "5h"), ("seven_day", "7d"), ("seven_day_opus", "7d Opus"),
                            ("seven_day_sonnet", "7d Sonnet")):
@@ -211,15 +213,21 @@ def quotas():
             if all(m[0] != label for m in meters) and (reset is None or _future(reset)):
                 meters.append((label, float(pct), reset))
         if meters:
-            out.append(("Claude", None, meters))
+            ms = cached.get("fetchedAtMs")
+            out.append({"product": "Claude", "plan": None, "windows": meters, "credits": None,
+                        "as_of": datetime.fromtimestamp(ms / 1000, timezone.utc) if isinstance(ms, (int, float)) else None})
     except (OSError, ValueError, AttributeError):
         pass
+    # Codex repeats the reading on every turn, so the log it wrote last holds the newest one.
+    # Stopping there keeps this from reading every log on the machine.
     newest = None
-    for f in glob.glob(codex_glob(), recursive=True):
+    for f in sorted(glob.glob(codex_glob(), recursive=True), key=os.path.getmtime, reverse=True):
         for d in read_jsonl(f):
             p = d.get("payload") or {}
             if p.get("type") == "token_count" and p.get("rate_limits") and (newest is None or d.get("timestamp", "") >= newest[0]):
                 newest = (d.get("timestamp", ""), p["rate_limits"])
+        if newest:
+            break
     if newest:
         rl, meters = newest[1], []
         for k in ("primary", "secondary"):
@@ -231,8 +239,14 @@ def quotas():
                 mins = w.get("window_minutes") or 0
                 label = "7d" if mins == 10080 else f"{mins // 1440}d" if mins and mins % 1440 == 0 else f"{round(mins / 60)}h"
                 meters.append((label, float(w.get("used_percent") or 0), reset))
-        if meters:
-            out.append(("Codex", (rl.get("plan_type") or "").capitalize() or None, meters))
+        credits = rl.get("credits") if isinstance(rl.get("credits"), dict) else {}
+        try:
+            balance = float(credits["balance"]) if credits.get("has_credits") and not credits.get("unlimited") else None
+        except (KeyError, TypeError, ValueError):
+            balance = None
+        if meters or balance is not None:
+            out.append({"product": "Codex", "plan": (rl.get("plan_type") or "").capitalize() or None,
+                        "windows": meters, "credits": balance, "as_of": _iso(newest[0])})
     return out
 
 
@@ -241,11 +255,13 @@ def print_quotas(qs):
         print("No plan limit data found (Claude: ~/.claude.json, Codex: session logs).")
         return
     print("\nPlan limits (as last recorded locally)")
-    for product, plan, meters in qs:
-        for label, pct, reset in meters:
+    for q in qs:
+        name = f"{q['product']} ({q['plan']})" if q["plan"] else q["product"]
+        for label, pct, reset in q["windows"]:
             when = reset.astimezone().strftime("%b %d %H:%M") if reset else "?"
-            name = f"{product} ({plan})" if plan else product
             print(f"  {name:16}{label:10}{pct:>6.0f}%   resets {when}")
+        if q["credits"] is not None:
+            print(f"  {name:16}{'credits':10}{q['credits']:>7,.0f}")
 
 
 def collect(days):
@@ -285,9 +301,9 @@ def main(argv=None):
     if a.quota:
         qs = quotas()
         if a.json:
-            json.dump([{"product": p, "plan": pl, "windows": [
-                {"window": l, "used_percent": v, "resets_at": r.isoformat() if r else None} for l, v, r in ms]}
-                for p, pl, ms in qs], sys.stdout, indent=2)
+            json.dump([{**q, "as_of": q["as_of"].isoformat() if q["as_of"] else None, "windows": [
+                {"window": l, "used_percent": v, "resets_at": r.isoformat() if r else None}
+                for l, v, r in q["windows"]]} for q in qs], sys.stdout, indent=2)
             print()
         else:
             print_quotas(qs)

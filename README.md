@@ -58,7 +58,7 @@ Logins are read per request, sent only to their own service, and never stored or
 pipx install git+https://github.com/Longado/tokenly   # or: python3 tokenly.py
 tokenly                  # last 30 days by day / provider / model / project
 tokenly 7 --by provider  # one grouping: day | provider | model | project | all
-tokenly --quota          # plan limits as last recorded locally
+tokenly --quota          # plan limits and the Codex credit balance, as last recorded locally
 tokenly --json           # machine-readable (also with --quota)
 ```
 
